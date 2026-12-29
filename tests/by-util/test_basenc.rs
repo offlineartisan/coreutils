@@ -190,6 +190,16 @@ fn test_base32hex_truncated_block_keeps_prefix() {
         .stderr_is("basenc: invalid input\n");
 }
 
+#[test]
+fn test_base32hex_invalid_trailing_byte_emits_no_output() {
+    new_ucmd!()
+        .args(&["--base32hex", "-d"])
+        // spell-checker:disable-next-line
+        .pipe_in("CPNMU\0")
+        .fails()
+        .stderr_only("basenc: invalid input\n");
+}
+
 // This test fails if the Base16 output buffer is not explicitly flushed.
 #[uutests::wasi_ignore(HostPathsNotVisible)]
 #[test]

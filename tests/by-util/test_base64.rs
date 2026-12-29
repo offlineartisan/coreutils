@@ -342,3 +342,45 @@ fn test_base64_file_with_trailing_slash() {
         .fails()
         .stderr_only("base64: a/: Not a directory\n");
 }
+
+#[test]
+fn test_stream_multi_chunk_round_trip_and_ignore_garbage() {
+    let raw: Vec<u8> = (0..24_000usize)
+        .map(|i| ((i * 73 + 19) & 0xFF) as u8)
+        .collect();
+
+    // Unwrapped (-w0) encode -> zero-copy decode path across multiple 4 KiB chunks.
+    let unwrapped = new_ucmd!()
+        .arg("-w0")
+        .pipe_in(raw.clone())
+        .succeeds()
+        .stdout_move_bytes();
+    assert!(!unwrapped.contains(&b'\n'));
+    new_ucmd!()
+        .arg("-d")
+        .pipe_in(unwrapped)
+        .succeeds()
+        .stdout_only_bytes(raw.clone());
+
+    // Wrapped (-w17) encode -> decode with CRLF and with `-i` interspersed garbage.
+    let wrapped = new_ucmd!()
+        .arg("-w17")
+        .pipe_in(raw.clone())
+        .succeeds()
+        .stdout_move_bytes();
+    let mut noisy = Vec::with_capacity(wrapped.len() + 4096);
+    for (idx, &b) in wrapped.iter().enumerate() {
+        if b == b'\n' {
+            noisy.push(b'\r');
+        } else if idx % 29 == 0 {
+            noisy.push(0x00);
+            noisy.push(0xFF);
+        }
+        noisy.push(b);
+    }
+    new_ucmd!()
+        .args(&["-d", "-i"])
+        .pipe_in(noisy)
+        .succeeds()
+        .stdout_only_bytes(raw);
+}
