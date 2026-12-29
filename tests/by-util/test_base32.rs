@@ -194,3 +194,43 @@ fn test_base32_file_with_trailing_slash() {
         .fails()
         .stderr_only("base32: a/: Not a directory\n");
 }
+
+#[test]
+fn test_decode_multi_chunk_concatenated_padded() {
+    // Span multiple 8 KiB decode chunks with concatenated padded Base32 blocks.
+    // spell-checker:disable-next-line
+    let input = "MFRGG===\n".repeat(1200);
+    let expected = "abc".repeat(1200);
+    new_ucmd!()
+        .arg("-d")
+        .pipe_in(input)
+        .succeeds()
+        .stdout_only(expected);
+}
+
+#[test]
+fn test_decode_multi_chunk_error_keeps_partial_prefix() {
+    // An invalid byte mid-way through chunk 2 must still flush valid preceding blocks.
+    // spell-checker:disable-next-line
+    let mut input = "MFRGGZDF".repeat(1027);
+    input.push('!');
+    // spell-checker:disable-next-line
+    input.push_str("MFRGGZDF");
+    new_ucmd!()
+        .arg("-d")
+        .pipe_in(input)
+        .fails()
+        .stdout_is("abcde".repeat(1027))
+        .stderr_is("base32: invalid input\n");
+}
+
+#[test]
+fn test_decode_invalid_byte_in_short_remainder() {
+    // A non-alphabet byte in the trailing remainder must not be trimmed into a valid prefix.
+    new_ucmd!()
+        .arg("-d")
+        // spell-checker:disable-next-line
+        .pipe_in("MFRGG\0")
+        .fails()
+        .stderr_only("base32: invalid input\n");
+}

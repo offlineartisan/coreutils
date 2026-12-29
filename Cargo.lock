@@ -3091,6 +3091,7 @@ version = "0.13.0"
 dependencies = [
  "clap",
  "fluent",
+ "memchr",
  "rustix",
  "uucore",
 ]

@@ -36,15 +36,15 @@ impl Base64SimdWrapper {
     }
 
     fn decode_padded(&self, input: &[u8], output: &mut Vec<u8>) -> Result<(), ()> {
-        let decoded_bytes = self.engine(true).decode_to_vec(input).map_err(|_| ())?;
-        output.extend_from_slice(&decoded_bytes);
-        Ok(())
+        self.engine(true)
+            .decode_append(input, output)
+            .map_err(|_| ())
     }
 
     fn decode_unpadded(&self, input: &[u8], output: &mut Vec<u8>) -> Result<(), ()> {
-        let decoded_bytes = self.engine(false).decode_to_vec(input).map_err(|_| ())?;
-        output.extend_from_slice(&decoded_bytes);
-        Ok(())
+        self.engine(false)
+            .decode_append(input, output)
+            .map_err(|_| ())
     }
 
     pub fn new(
@@ -73,6 +73,15 @@ impl SupportsFastDecodeAndEncode for Base64SimdWrapper {
 
     fn decode_into_vec(&self, input: &[u8], output: &mut Vec<u8>) -> UResult<()> {
         let original_len = output.len();
+
+        // Fast path: aligned chunks with no mid-stream '=' decode in a single SIMD pass
+        // without pre-scanning the input for padding bytes.
+        if self.use_padding && input.len().is_multiple_of(4) {
+            if self.decode_padded(input, output).is_ok() {
+                return Ok(());
+            }
+            output.truncate(original_len);
+        }
 
         let decode_result = if self.use_padding {
             // GNU coreutils keeps decoding even when '=' appears before the true end
@@ -142,6 +151,11 @@ impl SupportsFastDecodeAndEncode for Base64SimdWrapper {
 
         output.extend(encoded.as_bytes());
 
+        Ok(())
+    }
+
+    fn encode_to_vec(&self, input: &[u8], output: &mut Vec<u8>) -> UResult<()> {
+        self.engine(self.use_padding).encode_append(input, output);
         Ok(())
     }
 
@@ -231,6 +245,14 @@ pub trait SupportsFastDecodeAndEncode {
     fn decode_into_vec(&self, input: &[u8], output: &mut Vec<u8>) -> UResult<()>;
 
     fn encode_to_vec_deque(&self, input: &[u8], output: &mut VecDeque<u8>) -> UResult<()>;
+
+    /// Encodes `input` and appends the encoded bytes to a flat `Vec<u8>`.
+    fn encode_to_vec(&self, input: &[u8], output: &mut Vec<u8>) -> UResult<()> {
+        let mut deque = VecDeque::new();
+        self.encode_to_vec_deque(input, &mut deque)?;
+        output.extend_from_slice(deque.make_contiguous());
+        Ok(())
+    }
 
     /// Inputs with a length that is a multiple of this number do not have padding when encoded. For instance:
     ///
@@ -326,6 +348,13 @@ impl SupportsFastDecodeAndEncode for Base58Wrapper {
     }
 
     fn encode_to_vec_deque(&self, input: &[u8], output: &mut VecDeque<u8>) -> UResult<()> {
+        let mut encoded = Vec::new();
+        self.encode_to_vec(input, &mut encoded)?;
+        output.extend(encoded);
+        Ok(())
+    }
+
+    fn encode_to_vec(&self, input: &[u8], output: &mut Vec<u8>) -> UResult<()> {
         if input.is_empty() {
             return Ok(());
         }
@@ -336,9 +365,7 @@ impl SupportsFastDecodeAndEncode for Base58Wrapper {
         // Skip leading zeros
         let input_trimmed = &input[leading_zeros..];
         if input_trimmed.is_empty() {
-            for _ in 0..leading_zeros {
-                output.push_back(b'1');
-            }
+            output.resize(output.len() + leading_zeros, b'1');
             return Ok(());
         }
 
@@ -346,9 +373,7 @@ impl SupportsFastDecodeAndEncode for Base58Wrapper {
         let digits = BigUint::from_bytes_be(input_trimmed).to_radix_be(58);
 
         // Add leading 1s for leading zeros in input
-        for _ in 0..leading_zeros {
-            output.push_back(b'1');
-        }
+        output.resize(output.len() + leading_zeros, b'1');
         output.extend(digits.into_iter().map(|digit| alphabet[usize::from(digit)]));
 
         Ok(())
@@ -392,6 +417,13 @@ impl SupportsFastDecodeAndEncode for Z85Wrapper {
     }
 
     fn encode_to_vec_deque(&self, input: &[u8], output: &mut VecDeque<u8>) -> UResult<()> {
+        let mut encoded = Vec::new();
+        self.encode_to_vec(input, &mut encoded)?;
+        output.extend(encoded);
+        Ok(())
+    }
+
+    fn encode_to_vec(&self, input: &[u8], output: &mut Vec<u8>) -> UResult<()> {
         // According to the spec we should not accept inputs whose len is not a multiple of 4.
         // However, the z85 crate implements a padded encoding and accepts such inputs. We have to manually check for them.
         if !input.len().is_multiple_of(4) {
@@ -403,7 +435,7 @@ impl SupportsFastDecodeAndEncode for Z85Wrapper {
 
         let string = z85::encode(input);
 
-        output.extend(string.as_bytes());
+        output.extend_from_slice(string.as_bytes());
 
         Ok(())
     }
@@ -459,6 +491,13 @@ impl SupportsFastDecodeAndEncode for EncodingWrapper {
         Ok(())
     }
 
+    fn encode_to_vec(&self, input: &[u8], output: &mut Vec<u8>) -> UResult<()> {
+        let output_len = output.len();
+        output.resize(output_len + self.encoding.encode_len(input.len()), 0);
+        self.encoding.encode_mut(input, &mut output[output_len..]);
+        Ok(())
+    }
+
     fn unpadded_multiple(&self) -> usize {
         self.unpadded_multiple
     }
@@ -497,6 +536,10 @@ impl SupportsFastDecodeAndEncode for Base32Wrapper {
 
     fn encode_to_vec_deque(&self, input: &[u8], output: &mut VecDeque<u8>) -> UResult<()> {
         self.inner.encode_to_vec_deque(input, output)
+    }
+
+    fn encode_to_vec(&self, input: &[u8], output: &mut Vec<u8>) -> UResult<()> {
+        self.inner.encode_to_vec(input, output)
     }
 
     fn unpadded_multiple(&self) -> usize {
@@ -543,8 +586,13 @@ impl SupportsFastDecodeAndEncode for Base32Wrapper {
 
 #[cfg(test)]
 mod tests {
-    use super::base58_digits_to_number;
+    use super::{
+        BASE2LSBF, BASE2MSBF, Base32Wrapper, Base58Wrapper, Base64SimdWrapper, EncodingWrapper,
+        SupportsFastDecodeAndEncode, Z85Wrapper, base58_digits_to_number,
+        for_base_common::{BASE32, BASE32HEX, HEXUPPER_PERMISSIVE},
+    };
     use num_bigint::BigUint;
+    use std::collections::VecDeque;
 
     #[test]
     fn base58_split_conversion_matches_direct_conversion() {
@@ -566,6 +614,99 @@ mod tests {
                 BigUint::from_radix_be(slice, 58).unwrap(),
                 "length {len}"
             );
+        }
+    }
+
+    #[test]
+    fn base64_simd_decode_fast_path_and_fallback() {
+        // spell-checker:disable
+        const STD_ALPHABET: &[u8] =
+            b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/=";
+        const URL_ALPHABET: &[u8] =
+            b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_=";
+        // spell-checker:enable
+
+        let std_wrapper = Base64SimdWrapper::new(true, 4, 3, STD_ALPHABET);
+        let url_wrapper = Base64SimdWrapper::new(true, 4, 3, URL_ALPHABET);
+
+        // spell-checker:disable
+        // Aligned fast path preserves pre-existing prefix bytes in `output`.
+        let mut out = b"pre:".to_vec();
+        std_wrapper
+            .decode_into_vec(b"QUJDREVGRw==", &mut out)
+            .unwrap();
+        assert_eq!(out, b"pre:ABCDEFG");
+
+        // Concatenated padded blocks + unpadded tail trigger the fallback path.
+        out.clear();
+        std_wrapper
+            .decode_into_vec(b"MTIzNA==QUJDMTIzNA", &mut out)
+            .unwrap();
+        assert_eq!(out, b"1234ABC1234");
+
+        // Error on aligned input truncates `output` back to its prior length.
+        let mut out = b"keep".to_vec();
+        assert!(std_wrapper.decode_into_vec(b"QUJD!BAD", &mut out).is_err());
+        assert_eq!(out, b"keep");
+
+        // URL-safe alphabet decode works for both padded and unpadded tails.
+        out.clear();
+        url_wrapper
+            .decode_into_vec(b"Pz8=dG8-YmU_YQ", &mut out)
+            .unwrap();
+        assert_eq!(out, b"??to>be?a");
+        // spell-checker:enable
+    }
+
+    #[test]
+    fn encode_to_vec_matches_encode_to_vec_deque_for_all_wrappers() {
+        // spell-checker:disable
+        const STD_ALPHABET: &[u8] =
+            b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/=";
+        const URL_ALPHABET: &[u8] =
+            b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_=";
+        // spell-checker:enable
+
+        let wrappers: Vec<Box<dyn SupportsFastDecodeAndEncode>> = vec![
+            Box::new(Base64SimdWrapper::new(true, 4, 3, STD_ALPHABET)),
+            Box::new(Base64SimdWrapper::new(true, 4, 3, URL_ALPHABET)),
+            Box::new(Base32Wrapper::new(
+                BASE32,
+                8,
+                5,
+                // spell-checker:disable-next-line
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567=",
+            )),
+            Box::new(Base32Wrapper::new(
+                BASE32HEX,
+                8,
+                5,
+                // spell-checker:disable-next-line
+                b"0123456789ABCDEFGHIJKLMNOPQRSTUV=",
+            )),
+            Box::new(EncodingWrapper::new(
+                HEXUPPER_PERMISSIVE,
+                2,
+                1,
+                // spell-checker:disable-next-line
+                b"0123456789ABCDEFabcdef",
+            )),
+            Box::new(EncodingWrapper::new(BASE2MSBF, 8, 1, b"01")),
+            Box::new(EncodingWrapper::new(BASE2LSBF, 8, 1, b"01")),
+            Box::new(Z85Wrapper {}),
+            Box::new(Base58Wrapper {}),
+        ];
+
+        // Length 60 is divisible by 4 (Z85), 3 (Base64), and 5 (Base32).
+        let input: Vec<u8> = (0u8..60)
+            .map(|i| i.wrapping_mul(37).wrapping_add(11))
+            .collect();
+        for wrapper in &wrappers {
+            let mut vec_out = b"prefix".to_vec();
+            let mut deque_out = VecDeque::from(b"prefix".to_vec());
+            wrapper.encode_to_vec(&input, &mut vec_out).unwrap();
+            wrapper.encode_to_vec_deque(&input, &mut deque_out).unwrap();
+            assert_eq!(vec_out, deque_out.make_contiguous());
         }
     }
 }
